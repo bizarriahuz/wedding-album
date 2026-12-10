@@ -82,7 +82,7 @@ const MAX_VOICE_BYTES = 10 * 1024 * 1024; // about two minutes of compressed voi
 const AUDIO_EXT = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/wav': 'wav' };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -118,7 +118,7 @@ export default {
 
       if (path === '/api/owner/reset' && request.method === 'POST') return ownerReset(request, env, url);
 
-      if (path === '/api/enquiries' && request.method === 'POST') return postEnquiry(request, env);
+      if (path === '/api/enquiries' && request.method === 'POST') return postEnquiry(request, env, ctx);
       if (path === '/api/enquiries' && request.method === 'GET') return listEnquiries(request, env);
       if (path === '/api/demo/setup' && request.method === 'POST') return setupDemo(request, env, url);
 
@@ -915,7 +915,7 @@ function json(data, status = 200) {
 
 // ---------- website: enquiries ----------
 
-async function postEnquiry(request, env) {
+async function postEnquiry(request, env, ctx) {
   const b = await readJson(request);
   if (String(b?.website ?? '').trim()) return json({ ok: true }); // honeypot: bots fill every field
   const name = String(b?.name ?? '').trim();
@@ -938,7 +938,123 @@ async function postEnquiry(request, env) {
   await env.DB.prepare(
     'INSERT INTO enquiries (id, name, email, wedding_date, guests, package, message, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).bind(crypto.randomUUID(), name, email, wedding_date, guests, pkg, message || null, ipHash).run();
+  // Saved first, so an email hiccup never loses an enquiry. Sent after the reply so the form stays quick.
+  const mail = notifyEnquiry(env, { name, email, wedding_date, guests, pkg, message })
+    .catch((err) => console.error('enquiry email failed:', err?.message || err));
+  if (ctx?.waitUntil) ctx.waitUntil(mail); else await mail;
   return json({ ok: true }, 201);
+}
+
+// ---------- website: enquiry email ----------
+// Mails each enquiry to our own inbox through Namecheap Private Email (SMTP over TLS).
+// Needs the secret SMTP_PASS (the hello@ mailbox password); without it, enquiries are only saved.
+
+const SMTP_HOST = 'mail.privateemail.com';
+const SMTP_PORT = 465;
+const ENQUIRY_INBOX = 'hello@madeofmemories.site';
+
+async function notifyEnquiry(env, e) {
+  if (!env.SMTP_PASS) return;
+  const inbox = env.SMTP_USER || ENQUIRY_INBOX;
+  const when = e.wedding_date
+    ? new Date(e.wedding_date + 'T00:00:00Z').toLocaleDateString('en-SG', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+    : 'Not given';
+  const body = [
+    `New enquiry from the website.`,
+    ``,
+    `Names: ${e.name}`,
+    `Email: ${e.email}`,
+    `Wedding date: ${when}`,
+    `Guests: ${e.guests || 'Not given'}`,
+    `Package: ${e.pkg || 'Not sure yet'}`,
+    ``,
+    `Message:`,
+    e.message || '(none)',
+    ``,
+    `Reply to this email to answer them directly.`,
+  ].join('\r\n');
+  await smtpSend(env, {
+    from: inbox,
+    to: inbox,
+    replyTo: e.email,
+    replyName: e.name,
+    subject: `New enquiry: ${e.name}${e.wedding_date ? ' (' + when + ')' : ''}`,
+    text: body,
+  });
+}
+
+function mimeWord(text) {
+  return /^[\x20-\x7e]*$/.test(text) ? text : `=?UTF-8?B?${b64(text)}?=`;
+}
+
+function b64(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function headerSafe(text) {
+  return String(text).replace(/[\r\n]+/g, ' ').trim();
+}
+
+async function smtpSend(env, m) {
+  const { connect } = await import('cloudflare:sockets');
+  const host = env.SMTP_HOST || SMTP_HOST;
+  const port = Number(env.SMTP_PORT || SMTP_PORT);
+  const tls = env.SMTP_TLS !== 'off';
+  const socket = connect({ hostname: host, port }, { secureTransport: tls ? 'on' : 'off' });
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let buf = '';
+
+  // Read one full reply (multi-line replies use "250-" until the last "250 ").
+  async function reply(expect) {
+    for (;;) {
+      const lines = buf.split('\r\n');
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (/^\d{3} /.test(lines[i]) || /^\d{3}$/.test(lines[i])) {
+          buf = lines.slice(i + 1).join('\r\n');
+          const code = Number(lines[i].slice(0, 3));
+          if (expect && !expect.includes(code)) throw new Error(`SMTP ${code}: ${lines[i].slice(4)}`);
+          return code;
+        }
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error('SMTP connection closed');
+      buf += dec.decode(value, { stream: true });
+    }
+  }
+  const send = (line) => writer.write(enc.encode(line + '\r\n'));
+
+  let timeout;
+  const timer = new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('SMTP timed out')), 20000); });
+  const talk = (async () => {
+    await reply([220]);
+    await send('EHLO madeofmemories.site'); await reply([250]);
+    await send('AUTH PLAIN ' + b64(`\0${env.SMTP_USER || ENQUIRY_INBOX}\0${env.SMTP_PASS}`)); await reply([235]);
+    await send(`MAIL FROM:<${m.from}>`); await reply([250]);
+    await send(`RCPT TO:<${m.to}>`); await reply([250, 251]);
+    await send('DATA'); await reply([354]);
+    const domain = m.from.split('@')[1];
+    const headers = [
+      `From: ${mimeWord('Made of Memories website')} <${m.from}>`,
+      `To: <${m.to}>`,
+      `Reply-To: ${mimeWord(headerSafe(m.replyName).replace(/["\\]/g, ''))} <${headerSafe(m.replyTo)}>`,
+      `Subject: ${mimeWord(headerSafe(m.subject))}`,
+      `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`,
+      `Message-ID: <${crypto.randomUUID()}@${domain}>`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      'Content-Transfer-Encoding: base64',
+    ];
+    const encoded = b64(m.text).replace(/.{1,76}/g, '$&\r\n'); // base64 never starts a line with "."
+    await send(headers.join('\r\n') + '\r\n\r\n' + encoded + '.'); await reply([250]);
+    await send('QUIT');
+  })();
+  try { await Promise.race([talk, timer]); }
+  finally { clearTimeout(timeout); try { await socket.close(); } catch {} }
 }
 
 async function listEnquiries(request, env) {

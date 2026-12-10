@@ -32,4 +32,6 @@
   // Secret (not stored here): CREATE_KEY, your own password for creating events.
   //   local: put CREATE_KEY=... in .dev.vars
   //   live:  npx wrangler secret put CREATE_KEY
+  // Secret SMTP_PASS: the hello@madeofmemories.site mailbox password, so website enquiries are emailed to us.
+  //   Without it, enquiries are still saved and can be read from GET /api/enquiries.
 }
