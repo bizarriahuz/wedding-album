@@ -73,7 +73,7 @@ main { width: min(1060px, 100% - 40px); margin: 0 auto; }
 }
 
 /* ---------- packages ---------- */
-.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; align-items: stretch; }
+.plans { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; align-items: stretch; max-width: 780px; margin: 0 auto; }
 .plan { position: relative; display: flex; flex-direction: column; padding: 34px 28px 28px; border-radius: 14px; background: var(--paper); border: 1px solid var(--paper-line); text-align: center; }
 .plan.featured { background: var(--sage-bg); border-color: #d6dbc9; }
 .plan-name { margin: 0; font-weight: 400; font-size: 19px; letter-spacing: .32em; text-transform: uppercase; padding-left: .32em; }
@@ -425,6 +425,7 @@ body {
   filter: drop-shadow(0 1px 1px rgba(70, 52, 36, .2)); pointer-events: none;
 }
 .plan.featured .script-note { top: -36px; right: -4px; }
+@media (min-width: 901px) { .plan.featured .script-note { left: -6px; right: auto; } } /* side by side: top left, clear of the rose */
 /* FAQ rows and inputs feel pressed into the paper */
 .faq details { transition: background .25s; border-radius: 6px; }
 .faq details[open] { background: rgba(255, 255, 255, .45); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8); padding: 0 12px; margin: 0 -12px; }
