@@ -482,3 +482,9 @@ html.gsap-on .plan:hover, html.gsap-on .plan.featured:hover { transform: none; }
 
 /* the brand mark sits in a <picture> (AVIF with a WebP fallback); the wrapper takes no space of its own */
 picture.mark-pic { display: contents; }
+
+/* Our email address: footer on every page, and above the contact form */
+.foot-mail { margin: 0 0 6px; font-size: 16px; letter-spacing: .02em; }
+.foot-mail a, .direct-mail a, details p a[href^="mailto:"] { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; overflow-wrap: anywhere; }
+.foot-mail a:hover, .direct-mail a:hover, details p a[href^="mailto:"]:hover { color: #6f7856; }
+.direct-mail { margin: 8px 0 0; font-size: 16.5px; line-height: 1.6; color: #4c4a41; }
