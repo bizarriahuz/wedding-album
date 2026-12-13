@@ -80,6 +80,20 @@
       </div>
     </section>
 
+    <section class="card" id="dl-card">
+      <h2>Full album download for the couple</h2>
+      <p class="hint">Uses the creator key above. Makes a private link that downloads every photo, video and wish as one ZIP file, including anything shared later. Making a new link stops the old one working.</p>
+      <label for="dl-slug">Album address</label>
+      <input id="dl-slug" placeholder="harris-aqilah-a697" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="button" class="full" id="dl-go">Make download link</button>
+      <div id="dl-msg" class="msg" role="status"></div>
+      <div id="dl-links" class="hidden">
+        <p class="hint" style="margin-top:14px"><b>Download link</b> (send to the couple only)</p>
+        <div class="linkbox"><input class="link" id="dl-url" readonly><button type="button" data-copy="dl-url">Copy</button></div>
+        <p class="hint" style="margin-top:12px">Copy it now: the link is only shown once.</p>
+      </div>
+    </section>
+
     <section id="done" class="card hidden">
       <h2>Album created</h2>
 
@@ -178,7 +192,23 @@
         } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
         $('reset-go').disabled = false;
       };
-      document.querySelectorAll('#reset-card [data-copy]').forEach((b) => (b.onclick = async () => {
+      $('dl-go').onclick = async () => {
+        const msg = $('dl-msg');
+        const key = $('key').value;
+        if (!key) { msg.className = 'msg err'; msg.textContent = 'Enter your creator key above first.'; return; }
+        if (!$('dl-slug').value.trim()) { msg.className = 'msg err'; msg.textContent = 'Enter the album address.'; return; }
+        $('dl-go').disabled = true; msg.className = 'msg'; msg.textContent = 'Working…';
+        try {
+          const res = await fetch('/api/owner/download-link', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Create-Key': key }, body: JSON.stringify({ slug: $('dl-slug').value }) });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Something went wrong');
+          msg.className = 'msg ok'; msg.textContent = 'Download link ready.';
+          $('dl-url').value = data.download_url;
+          $('dl-links').classList.remove('hidden');
+        } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
+        $('dl-go').disabled = false;
+      };
+      document.querySelectorAll('#reset-card [data-copy], #dl-card [data-copy]').forEach((b) => (b.onclick = async () => {
         const v = $(b.dataset.copy).value;
         try { await navigator.clipboard.writeText(v); } catch { $(b.dataset.copy).select(); document.execCommand('copy'); }
         b.textContent = 'Copied'; setTimeout(() => (b.textContent = 'Copy'), 1500);

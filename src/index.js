@@ -2,6 +2,8 @@
 //
 // Routes
 //   POST /api/events                 create an event (needs X-Create-Key = CREATE_KEY secret)
+//   POST /api/owner/download-link    make (or replace) a couple's full-album ZIP link (X-Create-Key)
+//   GET  /download/:slug/:token      the full album as one ZIP: photos, videos, Wishes.txt, voice wishes
 //   GET  /api/events/:slug           public event info for the guest page
 //   GET  /api/admin/:slug            full event info (needs X-Admin-Token)
 //   PATCH /api/admin/:slug           edit names, date, venue, type (needs X-Admin-Token)
@@ -36,6 +38,8 @@ const PRIVACY = ['public', 'private']; // private: each guest sees only their ow
 
 // Schema changes the live database needs, applied by the Worker itself on first use.
 // Each must be safe to run again: a "duplicate column" error means it's already done.
+import { planZip } from './zip.js';
+
 const MIGRATIONS = [
   "ALTER TABLE events ADD COLUMN theme TEXT NOT NULL DEFAULT 'sapphire'",
   "ALTER TABLE events ADD COLUMN welcome_message TEXT",
@@ -50,6 +54,8 @@ const MIGRATIONS = [
   // Uploads the couple or guest removed: a retry or a still-arriving upload of the same id must not bring them back
   `CREATE TABLE IF NOT EXISTS removed_media (
      id TEXT PRIMARY KEY, event_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+  // SHA-256 of the secret in the couple's full-album download link (made with the creator key)
+  "ALTER TABLE events ADD COLUMN download_token_hash TEXT",
 ];
 let schemaReady = false;
 async function ensureSchema(env) {
@@ -97,6 +103,13 @@ export default {
 
       if (path.startsWith('/api/')) await ensureSchema(env);
 
+      // The couple's full album as one ZIP, behind a secret link
+      const dl = path.match(/^\/download\/([a-z0-9-]+)\/([A-Za-z0-9]{20,64})(?:\.zip)?$/);
+      if (dl && (request.method === 'GET' || request.method === 'HEAD')) {
+        await ensureSchema(env);
+        return downloadAlbum(dl[1], dl[2], request, env, ctx);
+      }
+
       if (path === '/api/events' && request.method === 'POST') return createEvent(request, env, url);
 
       let m = path.match(/^\/api\/events\/([a-z0-9-]+)$/);
@@ -117,6 +130,7 @@ export default {
       if (m && request.method === 'DELETE') return deletePoster(m[1], request, env);
 
       if (path === '/api/owner/reset' && request.method === 'POST') return ownerReset(request, env, url);
+      if (path === '/api/owner/download-link' && request.method === 'POST') return ownerDownloadLink(request, env, url);
 
       if (path === '/api/enquiries' && request.method === 'POST') return postEnquiry(request, env, ctx);
       if (path === '/api/enquiries' && request.method === 'GET') return listEnquiries(request, env);
@@ -224,6 +238,133 @@ async function ownerReset(request, env, url) {
   }
   out.guest_url = `${url.origin}/e/${ev.slug}?t=${guestToken}`;
   return json(out);
+}
+
+// ---------- full-album download ----------
+
+async function ownerDownloadLink(request, env, url) {
+  const key = request.headers.get('X-Create-Key') || '';
+  if (!env.CREATE_KEY || !(await safeEqual(key, env.CREATE_KEY))) return json({ error: 'Wrong creator key' }, 401);
+  const body = await readJson(request);
+  const slug = String(body.slug || '').trim().toLowerCase().replace(/^.*\/(e|admin|download)\//, '').replace(/[/?#].*$/, '');
+  const ev = await env.DB.prepare('SELECT id, slug FROM events WHERE slug = ?').bind(slug).first();
+  if (!ev) return json({ error: 'No album at that address' }, 404);
+  // A new link replaces the old one, so a link sent to the wrong person can be cancelled
+  const token = randomString(32);
+  await env.DB.prepare('UPDATE events SET download_token_hash = ? WHERE id = ?').bind(await sha256(token), ev.id).run();
+  return json({ slug: ev.slug, download_url: `${url.origin}/download/${ev.slug}/${token}` });
+}
+
+function fileSafe(text, max = 60) {
+  const clean = String(text || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '');
+  return [...clean].slice(0, max).join('').trim();
+}
+
+function parseWhen(s) {
+  if (!s) return new Date(0);
+  const d = new Date(/T/.test(s) ? s : s.replace(' ', 'T') + 'Z');
+  return isNaN(d) ? new Date(0) : d;
+}
+
+function sgtLabel(d) {
+  return d.toLocaleString('en-SG', {
+    timeZone: 'Asia/Singapore', day: 'numeric', month: 'long', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', hour12: true,
+  }).replace(/\s?(am|pm)$/i, (m) => m.trim().toLowerCase());
+}
+
+async function downloadAlbum(slug, token, request, env, ctx) {
+  const notFound = () => new Response('This download link is not valid. Please ask us for a new one.', {
+    status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+  const ev = await env.DB.prepare('SELECT id, slug, couple_names, download_token_hash FROM events WHERE slug = ?').bind(slug).first();
+  if (!ev || !ev.download_token_hash || !(await safeEqual(await sha256(token), ev.download_token_hash))) return notFound();
+
+  const [mediaRows, wishRows] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT m.id, m.r2_key, m.kind, m.created_at, g.display_name AS guest_name
+         FROM media m LEFT JOIN guests g ON g.id = m.guest_id WHERE m.event_id = ?`).bind(ev.id),
+    env.DB.prepare(
+      `SELECT w.id, w.kind, w.body, w.r2_key, w.created_at, g.display_name AS guest_name
+         FROM wishes w LEFT JOIN guests g ON g.id = w.guest_id WHERE w.event_id = ?`).bind(ev.id),
+  ]);
+
+  // Real sizes come from storage; anything still uploading (not in storage yet) is left out
+  const sizes = new Map();
+  for (const prefix of [`events/${ev.id}/media/`, `events/${ev.id}/wishes/`]) {
+    let cursor;
+    do {
+      const page = await env.MEDIA.list({ prefix, cursor, limit: 1000 });
+      for (const o of page.objects) sizes.set(o.key, o.size);
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+
+  const couple = fileSafe(ev.couple_names, 80) || 'Our wedding';
+  const root = `${couple}/`;
+  const entries = [];
+  const open = (key) => async () => {
+    const obj = await env.MEDIA.get(key);
+    if (!obj) throw new Error(`missing ${key}`);
+    return obj.body;
+  };
+
+  const media = mediaRows.results
+    .filter((m) => sizes.has(m.r2_key))
+    .map((m) => ({ ...m, when: parseWhen(m.created_at) }))
+    .sort((a, b) => a.when - b.when);
+  const pad = String(media.length).length < 3 ? 3 : String(media.length).length;
+  media.forEach((m, i) => {
+    const ext = (m.r2_key.match(/\.([a-z0-9]{2,5})$/i) || [, m.kind === 'video' ? 'mp4' : 'jpg'])[1].toLowerCase();
+    entries.push({
+      name: `${root}Photos and videos/${String(i + 1).padStart(pad, '0')} - ${fileSafe(m.guest_name) || 'A guest'}.${ext}`,
+      size: sizes.get(m.r2_key), mtime: m.when, open: open(m.r2_key),
+    });
+  });
+
+  const wishes = wishRows.results
+    .filter((w) => w.kind !== 'voice' || sizes.has(w.r2_key))
+    .map((w) => ({ ...w, when: parseWhen(w.created_at) }))
+    .sort((a, b) => a.when - b.when);
+  const lines = [`Wishes for ${ev.couple_names}`, ''];
+  if (!wishes.length) lines.push('No wishes were left in this album.');
+  else lines.push(`${wishes.length} ${wishes.length === 1 ? 'wish' : 'wishes'} from your guests, in the order they were left.`, '');
+  let voiceNo = 0;
+  for (const w of wishes) {
+    const who = (w.guest_name || 'A guest').trim();
+    if (w.kind === 'voice') {
+      voiceNo++;
+      const ext = (w.r2_key.match(/\.([a-z0-9]{2,5})$/i) || [, 'webm'])[1].toLowerCase();
+      const file = `Voice wishes/${String(voiceNo).padStart(2, '0')} - ${fileSafe(who) || 'A guest'}.${ext}`;
+      entries.push({ name: root + file, size: sizes.get(w.r2_key), mtime: w.when, open: open(w.r2_key) });
+      lines.push(`${who}, ${sgtLabel(w.when)}`, `(Voice message: ${file})`, '', '');
+    } else {
+      lines.push(`${who}, ${sgtLabel(w.when)}`, String(w.body || '').trim(), '', '');
+    }
+  }
+  lines.push(`Collected with Made of Memories, madeofmemories.site`);
+  const wishesText = new TextEncoder().encode('\ufeff' + lines.join('\r\n') + '\r\n');
+  entries.push({ name: `${root}Wishes.txt`, size: wishesText.length, mtime: new Date(), open: async () => wishesText });
+
+  const zip = planZip(entries, { forceZip64: env.ZIP_FORCE64 === '1' });
+  // Browsers reject some symbols in a download's name, so keep it to letters, numbers and punctuation
+  const plain = couple.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0e\ufe0f\u20e3]/gu, '').replace(/\s+/g, ' ').trim() || 'Our wedding';
+  const fileName = `${plain} - Made of Memories.zip`;
+  const ascii = fileName.replace(/[^\x20-\x7e]/g, '').replace(/["\\]/g, '').replace(/\s+/g, ' ') || 'album.zip';
+  const headers = {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    'Content-Length': String(zip.length),
+    'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex',
+  };
+  if (request.method === 'HEAD') return new Response(null, { headers });
+  const { readable, writable } = new FixedLengthStream(zip.length);
+  const job = zip.write(writable);
+  if (ctx?.waitUntil) ctx.waitUntil(job);
+  return new Response(readable, { headers });
 }
 
 async function createEvent(request, env, url) {
